@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { McpConnectionsPanel } from "../components/McpConnectionsPanel";
 import { EmptyState, LoadingState } from "../components/StateViews";
 
 interface NotificationItem {
@@ -45,6 +46,7 @@ export function NotificationsPage() {
           ))}
         </ul>
       )}
+      <McpConnectionsPanel />
     </section>
   );
 }

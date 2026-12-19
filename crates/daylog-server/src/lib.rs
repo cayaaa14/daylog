@@ -6,6 +6,7 @@ pub mod comparator;
 pub mod dashboard;
 pub mod diary;
 pub mod integrations_api;
+pub mod mcp_server;
 pub mod notifications;
 pub mod org_sync;
 pub mod sales_context;
