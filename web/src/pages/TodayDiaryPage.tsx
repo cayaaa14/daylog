@@ -12,6 +12,7 @@ import { loginWithNik } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { RichTextToolbar } from "../components/RichTextEditor";
 import { ErrorState, SuccessState } from "../components/StateViews";
+import { VoiceRecorderPanel } from "../components/VoiceRecorderPanel";
 import { clearLocalDraft, loadLocalDraft, saveLocalDraft } from "../diary/draftStore";
 
 const TEMPLATES: Record<string, string> = {
@@ -237,6 +238,12 @@ export function TodayDiaryPage() {
             Buat Draft dari Aktivitas
           </button>
         </div>
+
+        <VoiceRecorderPanel
+          onApplyTranscript={(transcript) =>
+            updateContent(content ? `${content}\n${transcript}` : transcript)
+          }
+        />
 
         {aiError && <ErrorState message={aiError} />}
 

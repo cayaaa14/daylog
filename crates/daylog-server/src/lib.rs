@@ -9,3 +9,4 @@ pub mod integrations_api;
 pub mod notifications;
 pub mod org_sync;
 pub mod sales_context;
+pub mod voice;
