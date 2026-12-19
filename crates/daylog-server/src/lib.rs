@@ -5,6 +5,7 @@ pub mod collaboration;
 pub mod comparator;
 pub mod dashboard;
 pub mod diary;
+pub mod external_idp;
 pub mod integrations_api;
 pub mod notifications;
 pub mod org_sync;
