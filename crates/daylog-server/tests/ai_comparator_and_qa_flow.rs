@@ -14,6 +14,19 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn seed_user(pool: &PgPool, emp_code: &str, name: &str, branch_id: Uuid) -> Uuid {
+    sqlx::query(
+        r#"
+        INSERT INTO organizational_units (id, type, name, status)
+        VALUES ($1, 'branch', $2, 'active')
+        ON CONFLICT (id) DO NOTHING
+        "#,
+    )
+    .bind(branch_id)
+    .bind(format!("Branch {branch_id}"))
+    .execute(pool)
+    .await
+    .expect("seed branch");
+
     let user_id = Uuid::new_v4();
     sqlx::query(
         r#"
@@ -65,15 +78,14 @@ async fn seed_entry(
     let id = Uuid::new_v4();
     sqlx::query(
         r#"
-        INSERT INTO diary_entries (id, user_id, entry_date, status, content_html, content_plain, version)
-        VALUES ($1, $2, $3, $4, $5, $6, 1)
+        INSERT INTO diary_entries (id, user_id, entry_date, status, content_html, version)
+        VALUES ($1, $2, $3, $4, $5, 1)
         "#,
     )
     .bind(id)
     .bind(owner_id)
     .bind(entry_date)
     .bind(status)
-    .bind(content_html)
     .bind(content_html)
     .execute(pool)
     .await
