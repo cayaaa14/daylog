@@ -285,9 +285,26 @@ impl From<crate::auth::AuthError> for AppError {
         let msg = err.to_string();
         match err {
             crate::auth::AuthError::Db(e) => Self::from(e),
-            crate::auth::AuthError::AccountInactive | crate::auth::AuthError::IdentityRevoked => {
-                Self::forbidden(msg)
-            }
+            crate::auth::AuthError::AccountInactive
+            | crate::auth::AuthError::IdentityRevoked
+            | crate::auth::AuthError::UserNotProvisioned => Self::forbidden(msg),
+            crate::auth::AuthError::GoogleOidc(ref oidc_err) => match oidc_err {
+                daylog_integrations::google_oidc::GoogleOidcError::EmailNotVerified
+                | daylog_integrations::google_oidc::GoogleOidcError::PersonalGmailForbidden
+                | daylog_integrations::google_oidc::GoogleOidcError::DomainNotAllowed(_) => {
+                    Self::forbidden(msg)
+                }
+                daylog_integrations::google_oidc::GoogleOidcError::Http(_) => {
+                    Self::service_unavailable(msg)
+                }
+                daylog_integrations::google_oidc::GoogleOidcError::InvalidConfig(_) => {
+                    Self::internal(msg)
+                }
+                daylog_integrations::google_oidc::GoogleOidcError::ProviderStatus(_)
+                | daylog_integrations::google_oidc::GoogleOidcError::MissingClaims => {
+                    Self::unauthorized(msg)
+                }
+            },
             crate::auth::AuthError::LockedOut => Self::too_many_requests(msg),
             crate::auth::AuthError::Session(_) | crate::auth::AuthError::PasswordHash(_) => {
                 Self::internal(msg)

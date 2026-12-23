@@ -31,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ai_configured = config.ai_provider.is_some(),
         ai_model = ai_provider.model(),
         nusawork_configured = config.nusawork.is_some(),
+        google_oidc_configured = config.google_oidc.is_some(),
         "starting daylog-server"
     );
 
