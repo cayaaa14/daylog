@@ -567,3 +567,95 @@ async fn repeated_failed_totp_attempts_trigger_lockout(pool: PgPool) {
         .expect_err("account must be locked out after repeated failed TOTP attempts");
     assert!(matches!(err_lock, AuthError::LockedOut));
 }
+
+#[sqlx::test(migrations = "../daylog-db/migrations")]
+async fn google_callback_route_rejects_inactive_user_and_logs_in_active_user(pool: PgPool) {
+    let _store = setup_session_store(&pool).await;
+    let users = UserRepository::new(&pool);
+
+    let active_user = users
+        .create(CreateUser {
+            nik: "EMP-901".to_string(),
+            email: "active.route@daylog.co.id".to_string(),
+            full_name: "Active Route User".to_string(),
+            job_title: Some("Engineer".to_string()),
+            timezone: "Asia/Jakarta".to_string(),
+            primary_branch_id: None,
+            primary_dept_id: None,
+        })
+        .await
+        .expect("create active user");
+
+    let inactive_user = users
+        .create(CreateUser {
+            nik: "EMP-902".to_string(),
+            email: "inactive.route@daylog.co.id".to_string(),
+            full_name: "Inactive Route User".to_string(),
+            job_title: Some("Engineer".to_string()),
+            timezone: "Asia/Jakarta".to_string(),
+            primary_branch_id: None,
+            primary_dept_id: None,
+        })
+        .await
+        .expect("create inactive user");
+    sqlx::query("UPDATE users SET status = 'inactive' WHERE id = $1")
+        .bind(inactive_user.id)
+        .execute(&pool)
+        .await
+        .expect("deactivate user");
+
+    // 1. Active user succeeds via GET /api/v1/auth/google/callback
+    let active_server = MockServer::start().await;
+    mock_google_oidc(
+        &active_server,
+        "google-sub-route-active",
+        "active.route@daylog.co.id",
+        true,
+        Some("daylog.co.id"),
+    )
+    .await;
+    let active_oidc = Arc::new(oidc_client(&active_server, vec!["daylog.co.id"]));
+    let active_app = daylog_server::router::build_app(
+        daylog_server::state::AppState::from_pool(pool.clone()).with_google_oidc(Some(active_oidc)),
+    );
+    let ok_resp = active_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/google/callback?code=valid-route-code")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(ok_json["user_id"], active_user.id.to_string());
+
+    // 2. Inactive user is rejected with 403 Forbidden via GET /api/v1/auth/google/callback
+    let inactive_server = MockServer::start().await;
+    mock_google_oidc(
+        &inactive_server,
+        "google-sub-route-inactive",
+        "inactive.route@daylog.co.id",
+        true,
+        Some("daylog.co.id"),
+    )
+    .await;
+    let inactive_oidc = Arc::new(oidc_client(&inactive_server, vec!["daylog.co.id"]));
+    let inactive_app = daylog_server::router::build_app(
+        daylog_server::state::AppState::from_pool(pool).with_google_oidc(Some(inactive_oidc)),
+    );
+    let err_resp = inactive_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/google/callback?code=inactive-route-code")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status(), StatusCode::FORBIDDEN);
+}

@@ -1,4 +1,5 @@
 use axum::{middleware as axum_mw, routing::get, Json, Router};
+use daylog_integrations::google_oidc::DEFAULT_GOOGLE_AUTH_ENDPOINT;
 use tower_http::compression::CompressionLayer;
 use utoipa::OpenApi;
 
@@ -6,6 +7,7 @@ use crate::{
     admin::{admin_router, AdminService},
     ai_gateway::{ai_gateway_router, AiGatewayConfig, AiGatewayService},
     ai_phase2::{ai_phase2_router, AiPhase2Config, AiPhase2Service},
+    auth::google_auth_router,
     comparator::build_comparator_router,
     dashboard::{dashboard_router, DashboardService},
     diary::diary_router,
@@ -26,7 +28,7 @@ use crate::{
     search::build_search_router,
     semantic_search::{semantic_search_router, SemanticSearchService},
     standalone_auth::{standalone_auth_router, StandaloneAuthService},
-    state::AppState,
+    state::{AppState, EnvironmentMode},
     voice::{voice_router, VoiceConfig, VoiceService},
 };
 
@@ -51,6 +53,14 @@ pub fn build_app(state: AppState) -> Router {
     let pool = state.pool;
     let ai_provider = state.ai_provider;
     let stt_provider = state.stt_provider;
+    let google_oidc = state.google_oidc;
+    let google_auth_endpoint = state
+        .config
+        .google_oidc
+        .as_ref()
+        .map(|cfg| cfg.auth_endpoint.clone())
+        .unwrap_or_else(|| DEFAULT_GOOGLE_AUTH_ENDPOINT.to_string());
+    let secure_cookies = state.config.env == EnvironmentMode::Production;
     let crm_config = state.config.crm_config;
     let cors_origins = state.config.cors_allowed_origins;
     let metrics_bearer_token = state.config.metrics_bearer_token;
@@ -64,6 +74,12 @@ pub fn build_app(state: AppState) -> Router {
         .merge(health_router())
         .merge(readyz_router(pool.clone()))
         .merge(metrics_router(metrics_state))
+        .merge(google_auth_router(
+            pool.clone(),
+            google_oidc,
+            google_auth_endpoint,
+            secure_cookies,
+        ))
         .merge(admin_router(AdminService::new(pool.clone())))
         .merge(ai_gateway_router(AiGatewayService::new(
             pool.clone(),

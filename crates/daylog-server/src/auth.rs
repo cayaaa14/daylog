@@ -1,12 +1,20 @@
 use std::str::FromStr;
+use std::sync::Arc;
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
+use axum::extract::{Query, State};
+use axum::http::header::{COOKIE, LOCATION, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use daylog_db::{CreateUserIdentity, User, UserIdentityRepository, UserRepository};
 use daylog_integrations::google_oidc::{GoogleOidcClient, GoogleOidcError};
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use thiserror::Error;
@@ -16,6 +24,8 @@ use tower_sessions::session::Id as SessionId;
 use tower_sessions::{Expiry, Session, SessionManagerLayer, SessionStore};
 use tower_sessions_sqlx_store::PostgresStore;
 use uuid::Uuid;
+
+use crate::error::AppError;
 
 pub const SESSION_USER_ID_KEY: &str = "auth_user_id";
 
@@ -486,4 +496,149 @@ impl<'a> AuthService<'a> {
 
         Ok(record.is_some())
     }
+}
+
+const GOOGLE_OAUTH_STATE_COOKIE: &str = "daylog_google_oauth_state";
+
+#[derive(Clone)]
+struct GoogleAuthState {
+    pool: PgPool,
+    session_store: PostgresStore,
+    oidc: Option<Arc<GoogleOidcClient>>,
+    auth_endpoint: String,
+    secure_cookies: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GoogleCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GoogleLoginResponse {
+    pub user_id: Uuid,
+    pub nik: String,
+    pub email: String,
+    pub full_name: String,
+    pub status: String,
+}
+
+fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .map(str::trim)
+        .find_map(|pair| pair.strip_prefix(&prefix).map(ToString::to_string))
+}
+
+async fn google_start_handler(State(state): State<GoogleAuthState>) -> Result<Response, AppError> {
+    let Some(oidc) = state.oidc.as_ref() else {
+        return Err(AppError::service_unavailable(
+            "Google OIDC login is not configured",
+        ));
+    };
+
+    let oauth_state = generate_random_token_hex();
+    let redirect_url = oidc
+        .authorization_url(&state.auth_endpoint, &oauth_state)
+        .map_err(|e| AppError::from(AuthError::GoogleOidc(e)))?;
+
+    let location = HeaderValue::from_str(&redirect_url)
+        .map_err(|e| AppError::internal(format!("invalid Google authorization URL: {e}")))?;
+    let secure_attr = if state.secure_cookies { "; Secure" } else { "" };
+    let cookie_val = format!(
+        "{GOOGLE_OAUTH_STATE_COOKIE}={oauth_state}; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=600{secure_attr}"
+    );
+    let set_cookie = HeaderValue::from_str(&cookie_val)
+        .map_err(|e| AppError::internal(format!("invalid OAuth state cookie: {e}")))?;
+
+    let mut response = StatusCode::FOUND.into_response();
+    response.headers_mut().insert(LOCATION, location);
+    response.headers_mut().append(SET_COOKIE, set_cookie);
+    Ok(response)
+}
+
+async fn google_callback_handler(
+    State(state): State<GoogleAuthState>,
+    headers: HeaderMap,
+    Query(query): Query<GoogleCallbackQuery>,
+    session: Session,
+) -> Result<Response, AppError> {
+    let Some(oidc) = state.oidc.as_ref() else {
+        return Err(AppError::service_unavailable(
+            "Google OIDC login is not configured",
+        ));
+    };
+
+    if let Some(err) = query.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Err(AppError::unauthorized(format!(
+            "Google OIDC authorization error: {err}"
+        )));
+    }
+
+    let code = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::bad_request("missing required OAuth authorization code"))?;
+
+    if let Some(expected_state) = extract_cookie_value(&headers, GOOGLE_OAUTH_STATE_COOKIE) {
+        let provided_state = query.state.as_deref().unwrap_or_default();
+        if provided_state != expected_state {
+            return Err(AppError::bad_request("invalid OAuth state parameter"));
+        }
+    }
+
+    let auth = AuthService::new(&state.pool, &state.session_store, AuthPolicy::default());
+    let user = auth
+        .login_with_google(oidc, code, &session)
+        .await
+        .map_err(AppError::from)?;
+
+    let body = GoogleLoginResponse {
+        user_id: user.id,
+        nik: user.nik,
+        email: user.email,
+        full_name: user.full_name,
+        status: user.status,
+    };
+
+    let secure_attr = if state.secure_cookies { "; Secure" } else { "" };
+    let clear_cookie = format!(
+        "{GOOGLE_OAUTH_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/v1/auth/google; Max-Age=0{secure_attr}"
+    );
+    let mut response = (StatusCode::OK, Json(body)).into_response();
+    if let Ok(header_val) = HeaderValue::from_str(&clear_cookie) {
+        response.headers_mut().append(SET_COOKIE, header_val);
+    }
+    Ok(response)
+}
+
+/// Builds the Google OIDC login start and callback router backed by `PostgresStore` sessions.
+pub fn google_auth_router(
+    pool: PgPool,
+    oidc: Option<Arc<GoogleOidcClient>>,
+    auth_endpoint: String,
+    secure_cookies: bool,
+) -> Router {
+    let session_store = PostgresStore::new(pool.clone());
+    let state = GoogleAuthState {
+        pool,
+        session_store: session_store.clone(),
+        oidc,
+        auth_endpoint,
+        secure_cookies,
+    };
+
+    Router::new()
+        .route("/api/v1/auth/google/start", get(google_start_handler))
+        .route("/api/v1/auth/google/callback", get(google_callback_handler))
+        .layer(build_session_layer(session_store).with_secure(secure_cookies))
+        .with_state(state)
 }
