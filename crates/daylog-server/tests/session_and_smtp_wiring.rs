@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use daylog_db::{CreateUser, UserRepository};
 use daylog_server::{
     auth::{
         build_session_layer_from_config, build_signed_session_layer, AuthPolicy, AuthService,
@@ -268,15 +269,43 @@ async fn postgres_signed_session_created_and_revoked_via_revoke_all_user_session
     ]))
     .unwrap();
 
-    let user_id = Uuid::new_v4();
+    let user = UserRepository::new(&pool)
+        .create(CreateUser {
+            nik: "EMP-SESS-01".to_string(),
+            email: "session.test@daylog.co.id".to_string(),
+            full_name: "Session Test User".to_string(),
+            job_title: Some("Engineer".to_string()),
+            timezone: "Asia/Jakarta".to_string(),
+            primary_branch_id: None,
+            primary_dept_id: None,
+        })
+        .await
+        .expect("create user");
+    let user_id = user.id;
+
+    let setup_auth = AuthService::new(&pool, &store, AuthPolicy::default());
+    setup_auth
+        .set_local_password(user_id, &user.nik, "StrongPass!2026")
+        .await
+        .expect("set local password");
+
     let layer = build_session_layer_from_config(store.clone(), &config);
+    let login_pool = pool.clone();
+    let login_store = store.clone();
 
     let app = Router::new()
         .route(
             "/login",
-            post(move |session: Session| async move {
-                session.insert(SESSION_USER_ID_KEY, user_id).await.unwrap();
-                StatusCode::OK
+            post(move |session: Session| {
+                let login_pool = login_pool.clone();
+                let login_store = login_store.clone();
+                async move {
+                    let auth = AuthService::new(&login_pool, &login_store, AuthPolicy::default());
+                    auth.login_with_local_nik("EMP-SESS-01", "StrongPass!2026", None, &session)
+                        .await
+                        .expect("login with local password");
+                    StatusCode::OK
+                }
             }),
         )
         .route(
