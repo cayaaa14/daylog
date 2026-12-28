@@ -5,6 +5,10 @@ use daylog_integrations::{
         AiCompletionRequest, AiCompletionResponse, AiProvider, AiProviderConfig, AiProviderError,
         AiVendor, HttpAiProvider,
     },
+    google_oidc::{
+        GoogleOidcClient, GoogleOidcConfig, DEFAULT_GOOGLE_AUTH_ENDPOINT,
+        DEFAULT_GOOGLE_TOKEN_ENDPOINT, DEFAULT_GOOGLE_USERINFO_ENDPOINT,
+    },
     nusawork::{HttpNusaworkClient, NusaworkConfig},
 };
 use object_store::{memory::InMemory, ObjectStore};
@@ -49,6 +53,25 @@ pub struct GoogleOidcEnvConfig {
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: String,
+    pub allowed_domains: Vec<String>,
+    pub allow_personal_gmail: bool,
+    pub auth_endpoint: String,
+    pub token_endpoint: String,
+    pub userinfo_endpoint: String,
+}
+
+impl GoogleOidcEnvConfig {
+    pub fn to_oidc_config(&self) -> GoogleOidcConfig {
+        GoogleOidcConfig {
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            redirect_uri: self.redirect_uri.clone(),
+            token_endpoint: self.token_endpoint.clone(),
+            userinfo_endpoint: self.userinfo_endpoint.clone(),
+            allowed_domains: self.allowed_domains.clone(),
+            allow_personal_gmail: self.allow_personal_gmail,
+        }
+    }
 }
 
 impl fmt::Debug for GoogleOidcEnvConfig {
@@ -57,6 +80,11 @@ impl fmt::Debug for GoogleOidcEnvConfig {
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("redirect_uri", &self.redirect_uri)
+            .field("allowed_domains", &self.allowed_domains)
+            .field("allow_personal_gmail", &self.allow_personal_gmail)
+            .field("auth_endpoint", &self.auth_endpoint)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("userinfo_endpoint", &self.userinfo_endpoint)
             .finish()
     }
 }
@@ -381,6 +409,33 @@ impl ServerConfig {
         let g_id = non_empty(&get, "GOOGLE_CLIENT_ID");
         let g_secret = non_empty(&get, "GOOGLE_CLIENT_SECRET");
         let g_redirect = non_empty(&get, "GOOGLE_REDIRECT_URI");
+        let g_allowed_domains = non_empty(&get, "GOOGLE_ALLOWED_DOMAINS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let g_allow_personal_gmail = match non_empty(&get, "GOOGLE_ALLOW_PERSONAL_GMAIL") {
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(ConfigError::InvalidEnv {
+                        key: "GOOGLE_ALLOW_PERSONAL_GMAIL",
+                        reason: format!("expected true|false, got '{raw}'"),
+                    });
+                }
+            },
+            None => false,
+        };
+        let g_auth_endpoint = non_empty(&get, "GOOGLE_AUTH_ENDPOINT")
+            .unwrap_or_else(|| DEFAULT_GOOGLE_AUTH_ENDPOINT.to_string());
+        let g_token_endpoint = non_empty(&get, "GOOGLE_TOKEN_ENDPOINT")
+            .unwrap_or_else(|| DEFAULT_GOOGLE_TOKEN_ENDPOINT.to_string());
+        let g_userinfo_endpoint = non_empty(&get, "GOOGLE_USERINFO_ENDPOINT")
+            .unwrap_or_else(|| DEFAULT_GOOGLE_USERINFO_ENDPOINT.to_string());
         let google_oidc = match (g_id, g_secret, g_redirect) {
             (None, None, None) => None,
             (Some(client_id), Some(client_secret), Some(redirect_uri)) => {
@@ -388,6 +443,11 @@ impl ServerConfig {
                     client_id,
                     client_secret,
                     redirect_uri,
+                    allowed_domains: g_allowed_domains,
+                    allow_personal_gmail: g_allow_personal_gmail,
+                    auth_endpoint: g_auth_endpoint,
+                    token_endpoint: g_token_endpoint,
+                    userinfo_endpoint: g_userinfo_endpoint,
                 })
             }
             (None, _, _) => return Err(ConfigError::MissingEnv("GOOGLE_CLIENT_ID")),
@@ -600,6 +660,14 @@ impl ServerConfig {
             }
         }
     }
+
+    /// Builds a `GoogleOidcClient` when Google OIDC credentials are configured,
+    /// returning `None` (explicitly disabled) when unconfigured.
+    pub fn build_google_oidc_client(&self) -> Option<Arc<GoogleOidcClient>> {
+        self.google_oidc
+            .as_ref()
+            .map(|cfg| Arc::new(GoogleOidcClient::new(cfg.to_oidc_config())))
+    }
 }
 
 /// Fallback AI provider returned when no external LLM credentials are configured.
@@ -655,6 +723,7 @@ pub struct AppState {
     pub stt_provider: Arc<dyn SttProvider>,
     pub object_store: Arc<dyn ObjectStore>,
     pub nusawork_client: Option<Arc<HttpNusaworkClient>>,
+    pub google_oidc: Option<Arc<GoogleOidcClient>>,
     pub config: ServerConfig,
     pub mcp_state: McpState,
     pub pull_and_push_state: PullAndPushState,
@@ -669,12 +738,14 @@ impl AppState {
         config: ServerConfig,
     ) -> Self {
         let nusawork_client = config.build_nusawork_client();
+        let google_oidc = config.build_google_oidc_client();
         Self {
             pool,
             ai_provider,
             stt_provider,
             object_store,
             nusawork_client,
+            google_oidc,
             config,
             mcp_state: McpState::default(),
             pull_and_push_state: PullAndPushState::default(),
@@ -694,6 +765,7 @@ impl AppState {
 
     pub fn with_config(mut self, config: ServerConfig) -> Self {
         self.nusawork_client = config.build_nusawork_client();
+        self.google_oidc = config.build_google_oidc_client();
         self.config = config;
         self
     }
@@ -703,6 +775,11 @@ impl AppState {
         nusawork_client: Option<Arc<HttpNusaworkClient>>,
     ) -> Self {
         self.nusawork_client = nusawork_client;
+        self
+    }
+
+    pub fn with_google_oidc(mut self, google_oidc: Option<Arc<GoogleOidcClient>>) -> Self {
+        self.google_oidc = google_oidc;
         self
     }
 
@@ -985,5 +1062,62 @@ mod tests {
             assert!(!dbg.contains("top-secret-nw-999"));
             assert!(dbg.contains("[REDACTED]"));
         }
+    }
+
+    #[test]
+    fn google_oidc_env_parses_defaults_domains_endpoints_and_redacts_secret() {
+        let empty = ServerConfig::from_lookup(lookup(&[])).unwrap();
+        assert!(empty.google_oidc.is_none());
+        assert!(empty.build_google_oidc_client().is_none());
+
+        let complete = ServerConfig::from_lookup(lookup(&[
+            ("GOOGLE_CLIENT_ID", "daylog-google-client"),
+            ("GOOGLE_CLIENT_SECRET", "top-secret-google-oidc-999"),
+            (
+                "GOOGLE_REDIRECT_URI",
+                "https://daylog.co.id/api/v1/auth/google/callback",
+            ),
+            ("GOOGLE_ALLOWED_DOMAINS", "Daylog.co.id, subsidiary.co.id"),
+            ("GOOGLE_ALLOW_PERSONAL_GMAIL", "false"),
+            ("GOOGLE_AUTH_ENDPOINT", "https://accounts.test/auth"),
+            ("GOOGLE_TOKEN_ENDPOINT", "https://oauth2.test/token"),
+            ("GOOGLE_USERINFO_ENDPOINT", "https://oidc.test/userinfo"),
+        ]))
+        .unwrap();
+
+        let g = complete
+            .google_oidc
+            .as_ref()
+            .expect("google_oidc must be populated");
+        assert_eq!(g.client_id, "daylog-google-client");
+        assert_eq!(g.allowed_domains, vec!["daylog.co.id", "subsidiary.co.id"]);
+        assert!(!g.allow_personal_gmail);
+        assert_eq!(g.auth_endpoint, "https://accounts.test/auth");
+        assert_eq!(g.token_endpoint, "https://oauth2.test/token");
+        assert_eq!(g.userinfo_endpoint, "https://oidc.test/userinfo");
+
+        let client = complete
+            .build_google_oidc_client()
+            .expect("client must be constructed");
+        for dbg in [
+            format!("{complete:?}"),
+            format!("{g:?}"),
+            format!("{:?}", g.to_oidc_config()),
+            format!("{client:?}"),
+        ] {
+            assert!(!dbg.contains("top-secret-google-oidc-999"));
+            assert!(dbg.contains("[REDACTED]"));
+        }
+
+        let bad_flag =
+            ServerConfig::from_lookup(lookup(&[("GOOGLE_ALLOW_PERSONAL_GMAIL", "maybe")]))
+                .unwrap_err();
+        assert!(matches!(
+            bad_flag,
+            ConfigError::InvalidEnv {
+                key: "GOOGLE_ALLOW_PERSONAL_GMAIL",
+                ..
+            }
+        ));
     }
 }
