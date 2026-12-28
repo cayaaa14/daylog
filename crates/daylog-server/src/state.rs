@@ -265,7 +265,7 @@ impl Default for ServerConfig {
         Self {
             env: EnvironmentMode::Development,
             log_format: LogFormat::Pretty,
-            host: "0.0.0.0".to_string(),
+            host: "127.0.0.1".to_string(),
             port: 8080,
             database_url: "postgres://daylog:daylog@localhost:5432/daylog".to_string(),
             db_max_connections: 10,
@@ -330,12 +330,48 @@ impl ServerConfig {
             },
         };
 
-        let host = non_empty(&get, "DAYLOG_HOST").unwrap_or_else(|| "0.0.0.0".to_string());
+        if non_empty(&get, "DAYLOG_BIND_ADDR").is_some() {
+            return Err(ConfigError::InvalidEnv {
+                key: "DAYLOG_BIND_ADDR",
+                reason: "deprecated; use DAYLOG_HOST and DAYLOG_PORT instead".to_string(),
+            });
+        }
+
+        let host = match non_empty(&get, "DAYLOG_HOST") {
+            Some(raw) => {
+                let unbracketed = raw
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&raw);
+                let has_whitespace = raw.chars().any(char::is_whitespace);
+                let invalid_colon =
+                    unbracketed.contains(':') && unbracketed.parse::<std::net::IpAddr>().is_err();
+                if has_whitespace || invalid_colon {
+                    return Err(ConfigError::InvalidEnv {
+                        key: "DAYLOG_HOST",
+                        reason: format!(
+                            "invalid host '{raw}'; set host without port and use DAYLOG_PORT for the port"
+                        ),
+                    });
+                }
+                raw
+            }
+            None => "127.0.0.1".to_string(),
+        };
         let port = match non_empty(&get, "DAYLOG_PORT") {
-            Some(raw) => raw.parse::<u16>().map_err(|_| ConfigError::InvalidEnv {
-                key: "DAYLOG_PORT",
-                reason: format!("invalid TCP port '{raw}'"),
-            })?,
+            Some(raw) => {
+                let p = raw.parse::<u16>().map_err(|_| ConfigError::InvalidEnv {
+                    key: "DAYLOG_PORT",
+                    reason: format!("invalid TCP port '{raw}'"),
+                })?;
+                if p == 0 {
+                    return Err(ConfigError::InvalidEnv {
+                        key: "DAYLOG_PORT",
+                        reason: "must be between 1 and 65535".to_string(),
+                    });
+                }
+                p
+            }
             None => 8080,
         };
 
@@ -621,7 +657,11 @@ impl ServerConfig {
     }
 
     pub fn bind_addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 
     /// Builds an `HttpAiProvider` when AI provider credentials are fully configured,
@@ -819,7 +859,71 @@ mod tests {
         assert_eq!(cfg.env, EnvironmentMode::Development);
         assert_eq!(cfg.log_format, LogFormat::Pretty);
         assert_eq!(cfg.db_max_connections, 10);
+        assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 8080);
+        assert_eq!(cfg.bind_addr(), "127.0.0.1:8080");
+        assert_eq!(ServerConfig::default().bind_addr(), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn bind_host_and_port_env_defaults_valid_empty_and_invalid_cases() {
+        let empty =
+            ServerConfig::from_lookup(lookup(&[("DAYLOG_HOST", "   "), ("DAYLOG_PORT", "")]))
+                .unwrap();
+        assert_eq!(empty.host, "127.0.0.1");
+        assert_eq!(empty.port, 8080);
+        assert_eq!(empty.bind_addr(), "127.0.0.1:8080");
+
+        let explicit = ServerConfig::from_lookup(lookup(&[
+            ("DAYLOG_HOST", "0.0.0.0"),
+            ("DAYLOG_PORT", "9090"),
+        ]))
+        .unwrap();
+        assert_eq!(explicit.bind_addr(), "0.0.0.0:9090");
+
+        let ipv6 =
+            ServerConfig::from_lookup(lookup(&[("DAYLOG_HOST", "::1"), ("DAYLOG_PORT", "8080")]))
+                .unwrap();
+        assert_eq!(ipv6.bind_addr(), "[::1]:8080");
+
+        for bad_host in ["127.0.0.1:8080", "127.0.0.1 8080"] {
+            let err = ServerConfig::from_lookup(lookup(&[("DAYLOG_HOST", bad_host)])).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidEnv {
+                        key: "DAYLOG_HOST",
+                        ..
+                    }
+                ),
+                "expected InvalidEnv for DAYLOG_HOST='{bad_host}', got {err:?}"
+            );
+        }
+
+        for bad_port in ["0", "70000", "abc"] {
+            let err = ServerConfig::from_lookup(lookup(&[("DAYLOG_PORT", bad_port)])).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidEnv {
+                        key: "DAYLOG_PORT",
+                        ..
+                    }
+                ),
+                "expected InvalidEnv for DAYLOG_PORT='{bad_port}', got {err:?}"
+            );
+        }
+
+        let deprecated =
+            ServerConfig::from_lookup(lookup(&[("DAYLOG_BIND_ADDR", "127.0.0.1:8080")]))
+                .unwrap_err();
+        assert!(matches!(
+            deprecated,
+            ConfigError::InvalidEnv {
+                key: "DAYLOG_BIND_ADDR",
+                ..
+            }
+        ));
     }
 
     #[test]
