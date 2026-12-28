@@ -5,11 +5,11 @@ use daylog_integrations::{
         AiCompletionRequest, AiCompletionResponse, AiProvider, AiProviderConfig, AiProviderError,
         AiVendor, HttpAiProvider,
     },
-    nusawork::{HttpNusaworkClient, NusaworkConfig},
     google_oidc::{
         GoogleOidcClient, GoogleOidcConfig, DEFAULT_GOOGLE_AUTH_ENDPOINT,
         DEFAULT_GOOGLE_TOKEN_ENDPOINT, DEFAULT_GOOGLE_USERINFO_ENDPOINT,
     },
+    nusawork::{HttpNusaworkClient, NusaworkConfig},
 };
 use object_store::{memory::InMemory, ObjectStore};
 use sqlx::PgPool;
@@ -659,6 +659,8 @@ impl ServerConfig {
                 None
             }
         }
+    }
+
     /// Builds a `GoogleOidcClient` when Google OIDC credentials are configured,
     /// returning `None` (explicitly disabled) when unconfigured.
     pub fn build_google_oidc_client(&self) -> Option<Arc<GoogleOidcClient>> {
@@ -1060,6 +1062,9 @@ mod tests {
             assert!(!dbg.contains("top-secret-nw-999"));
             assert!(dbg.contains("[REDACTED]"));
         }
+    }
+
+    #[test]
     fn google_oidc_env_parses_defaults_domains_endpoints_and_redacts_secret() {
         let empty = ServerConfig::from_lookup(lookup(&[])).unwrap();
         assert!(empty.google_oidc.is_none());

@@ -621,7 +621,11 @@ async fn google_callback_route_rejects_inactive_user_and_logs_in_active_user(poo
     let ok_resp = active_app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/auth/google/callback?code=valid-route-code")
+                .uri("/api/v1/auth/google/callback?code=valid-route-code&state=csrf-active-state")
+                .header(
+                    header::COOKIE,
+                    "daylog_google_oauth_state=csrf-active-state",
+                )
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -651,7 +655,8 @@ async fn google_callback_route_rejects_inactive_user_and_logs_in_active_user(poo
     let err_resp = inactive_app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/auth/google/callback?code=inactive-route-code")
+                .uri("/api/v1/auth/google/callback?code=inactive-route-code&state=csrf-inactive-state")
+                .header(header::COOKIE, "daylog_google_oauth_state=csrf-inactive-state")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )

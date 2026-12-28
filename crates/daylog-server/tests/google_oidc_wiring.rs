@@ -149,7 +149,7 @@ async fn google_start_redirects_without_leaking_client_secret() {
 }
 
 #[tokio::test]
-async fn google_callback_rejects_missing_code_and_mismatched_state() {
+async fn google_callback_rejects_missing_code_missing_cookie_and_invalid_state() {
     let mock_server = MockServer::start().await;
     let app = configured_app(&mock_server);
 
@@ -165,6 +165,34 @@ async fn google_callback_rejects_missing_code_and_mismatched_state() {
         .unwrap();
     assert_eq!(missing_code.status(), StatusCode::BAD_REQUEST);
 
+    // Callback without OAuth state cookie must be rejected to prevent login CSRF
+    let missing_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/google/callback?code=valid-code&state=some-state")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_cookie.status(), StatusCode::BAD_REQUEST);
+
+    // Callback with cookie but missing state query param must be rejected
+    let missing_state_param = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/google/callback?code=valid-code")
+                .header(header::COOKIE, "daylog_google_oauth_state=expected-state")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_state_param.status(), StatusCode::BAD_REQUEST);
+
+    // Callback with mismatched state must be rejected
     let mismatched_state = app
         .oneshot(
             Request::builder()
@@ -194,7 +222,8 @@ async fn google_callback_rejects_wrong_hd_domain() {
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/auth/google/callback?code=auth-code-wrong-hd")
+                .uri("/api/v1/auth/google/callback?code=auth-code-wrong-hd&state=valid-csrf-state")
+                .header(header::COOKIE, "daylog_google_oauth_state=valid-csrf-state")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -224,7 +253,10 @@ async fn google_callback_rejects_unverified_email() {
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/auth/google/callback?code=auth-code-unverified")
+                .uri(
+                    "/api/v1/auth/google/callback?code=auth-code-unverified&state=valid-csrf-state",
+                )
+                .header(header::COOKIE, "daylog_google_oauth_state=valid-csrf-state")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -250,7 +282,8 @@ async fn google_callback_rejects_personal_gmail() {
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/auth/google/callback?code=auth-code-gmail")
+                .uri("/api/v1/auth/google/callback?code=auth-code-gmail&state=valid-csrf-state")
+                .header(header::COOKIE, "daylog_google_oauth_state=valid-csrf-state")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )

@@ -554,11 +554,12 @@ async fn google_callback_handler(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::bad_request("missing required OAuth authorization code"))?;
 
-    if let Some(expected_state) = extract_cookie_value(&headers, GOOGLE_OAUTH_STATE_COOKIE) {
-        let provided_state = query.state.as_deref().unwrap_or_default();
-        if provided_state != expected_state {
-            return Err(AppError::bad_request("invalid OAuth state parameter"));
-        }
+    let expected_state = extract_cookie_value(&headers, GOOGLE_OAUTH_STATE_COOKIE)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::bad_request("missing OAuth state cookie"))?;
+    let provided_state = query.state.as_deref().unwrap_or_default();
+    if provided_state.is_empty() || provided_state != expected_state {
+        return Err(AppError::bad_request("invalid OAuth state parameter"));
     }
 
     let auth = AuthService::new(&state.pool, &state.session_store, AuthPolicy::default());
