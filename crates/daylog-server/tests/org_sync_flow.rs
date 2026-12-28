@@ -547,3 +547,142 @@ async fn apalis_storage_enqueue_and_manual_admin_sync_endpoint(pool: PgPool) {
 
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[sqlx::test(migrations = "../daylog-db/migrations")]
+async fn wired_nusawork_env_apalis_job_and_build_app_route_deactivate_exited_user(pool: PgPool) {
+    let store = setup_session_store(&pool).await;
+    let mut storage = init_apalis_sync_storage(&pool)
+        .await
+        .expect("init apalis sync storage");
+
+    // 1. Sync active employee via wired ServerConfig -> build_nusawork_client -> build_app
+    let server_active = MockServer::start().await;
+    mount_nusawork_mocks(
+        &server_active,
+        json!([
+            {
+                "external_id": "NW-WIRE-1",
+                "nik": "EMP-WIRE-01",
+                "email": "wired.user@daylog.co.id",
+                "full_name": "Wired Employee",
+                "job_title": "Engineer",
+                "status": "active",
+                "timezone": "Asia/Jakarta"
+            }
+        ]),
+        json!([]),
+        json!([]),
+    )
+    .await;
+
+    let base_url_active = server_active.uri();
+    let cfg_active = daylog_server::state::ServerConfig::from_lookup(|key| match key {
+        "NUSAWORK_BASE_URL" => Some(base_url_active.clone()),
+        "NUSAWORK_CLIENT_ID" => Some("nw-wired-id".to_string()),
+        "NUSAWORK_CLIENT_SECRET" => Some("nw-wired-secret".to_string()),
+        "NUSAWORK_TIMEOUT_SECS" => Some("5".to_string()),
+        _ => None,
+    })
+    .expect("valid active Nusawork ServerConfig");
+    let app_active = daylog_server::router::build_app(
+        daylog_server::state::AppState::from_pool(pool.clone()).with_config(cfg_active),
+    );
+
+    let resp = app_active
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/integrations/nusawork/sync")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Establish an active local session for the synced employee
+    let auth = AuthService::new(&pool, &store, AuthPolicy::default());
+    let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE nik = 'EMP-WIRE-01'")
+        .fetch_one(&pool)
+        .await
+        .expect("synced user exists");
+    auth.set_local_password(user_id, "EMP-WIRE-01", "WiredPass!123")
+        .await
+        .expect("set local password");
+    let session = Session::new(None, Arc::new(store.clone()), None);
+    auth.login_with_local_nik("EMP-WIRE-01", "WiredPass!123", None, &session)
+        .await
+        .expect("active user can log in");
+    let sid = session.id().expect("session id").to_string();
+    assert!(auth.is_session_active(&sid).await.unwrap());
+
+    // 2. Scheduled apalis job sees employee deactivated in Nusawork -> revokes session & blocks login
+    let server_inactive = MockServer::start().await;
+    mount_nusawork_mocks(
+        &server_inactive,
+        json!([
+            {
+                "external_id": "NW-WIRE-1",
+                "nik": "EMP-WIRE-01",
+                "email": "wired.user@daylog.co.id",
+                "full_name": "Wired Employee",
+                "job_title": "Engineer",
+                "status": "resigned",
+                "timezone": "Asia/Jakarta"
+            }
+        ]),
+        json!([]),
+        json!([]),
+    )
+    .await;
+
+    let base_url_inactive = server_inactive.uri();
+    let cfg_inactive = daylog_server::state::ServerConfig::from_lookup(|key| match key {
+        "NUSAWORK_BASE_URL" => Some(base_url_inactive.clone()),
+        "NUSAWORK_CLIENT_ID" => Some("nw-wired-id".to_string()),
+        "NUSAWORK_CLIENT_SECRET" => Some("nw-wired-secret".to_string()),
+        "NUSAWORK_TIMEOUT_SECS" => Some("5".to_string()),
+        _ => None,
+    })
+    .expect("valid inactive Nusawork ServerConfig");
+    let client_inactive = cfg_inactive
+        .build_nusawork_client()
+        .expect("build Nusawork client");
+
+    let job = NusaworkSyncJob {
+        trigger_kind: SyncTriggerKind::Scheduled,
+        requested_by: None,
+        requested_at: chrono::Utc::now(),
+    };
+    daylog_server::org_sync::enqueue_nusawork_sync_job(&mut storage, job.clone())
+        .await
+        .expect("enqueue scheduled job in apalis");
+    let report = daylog_server::org_sync::execute_nusawork_sync_job(
+        &pool,
+        &store,
+        client_inactive.as_ref(),
+        job,
+    )
+    .await
+    .expect("execute scheduled job");
+    assert_eq!(report.status, SyncStatus::Succeeded);
+    assert_eq!(report.employees_deactivated, 1);
+
+    assert!(
+        !auth.is_session_active(&sid).await.unwrap(),
+        "deactivated user session must be revoked"
+    );
+    let login_err = auth
+        .login_with_local_nik(
+            "EMP-WIRE-01",
+            "WiredPass!123",
+            None,
+            &Session::new(None, Arc::new(store.clone()), None),
+        )
+        .await
+        .expect_err("deactivated user must be rejected");
+    assert!(matches!(
+        login_err,
+        daylog_server::auth::AuthError::AccountInactive
+    ));
+}

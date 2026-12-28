@@ -1,8 +1,11 @@
-use std::{fmt, future::Future, path::Path, pin::Pin, sync::Arc};
+use std::{fmt, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 
-use daylog_integrations::ai_provider::{
-    AiCompletionRequest, AiCompletionResponse, AiProvider, AiProviderConfig, AiProviderError,
-    AiVendor, HttpAiProvider,
+use daylog_integrations::{
+    ai_provider::{
+        AiCompletionRequest, AiCompletionResponse, AiProvider, AiProviderConfig, AiProviderError,
+        AiVendor, HttpAiProvider,
+    },
+    nusawork::{HttpNusaworkClient, NusaworkConfig},
 };
 use object_store::{memory::InMemory, ObjectStore};
 use sqlx::PgPool;
@@ -58,18 +61,39 @@ impl fmt::Debug for GoogleOidcEnvConfig {
     }
 }
 
-/// Optional Nusawork HRIS integration configuration.
+/// Optional Nusawork HRIS integration configuration (OAuth2 `client_credentials` only).
 #[derive(Clone)]
 pub struct NusaworkEnvConfig {
     pub base_url: String,
-    pub api_token: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub timeout_secs: u64,
+    pub sync_interval_secs: u64,
+}
+
+impl NusaworkEnvConfig {
+    pub fn to_nusawork_config(&self) -> NusaworkConfig {
+        NusaworkConfig {
+            base_url: self.base_url.clone(),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            timeout: Duration::from_secs(self.timeout_secs),
+        }
+    }
+
+    pub fn sync_interval(&self) -> Duration {
+        Duration::from_secs(self.sync_interval_secs)
+    }
 }
 
 impl fmt::Debug for NusaworkEnvConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NusaworkEnvConfig")
             .field("base_url", &self.base_url)
-            .field("api_token", &"[REDACTED]")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("timeout_secs", &self.timeout_secs)
+            .field("sync_interval_secs", &self.sync_interval_secs)
             .finish()
     }
 }
@@ -372,15 +396,52 @@ impl ServerConfig {
         };
 
         let nw_url = non_empty(&get, "NUSAWORK_BASE_URL");
-        let nw_token = non_empty(&get, "NUSAWORK_API_TOKEN");
-        let nusawork = match (nw_url, nw_token) {
-            (None, None) => None,
-            (Some(base_url), Some(api_token)) => Some(NusaworkEnvConfig {
+        let nw_client_id = non_empty(&get, "NUSAWORK_CLIENT_ID");
+        let nw_client_secret = non_empty(&get, "NUSAWORK_CLIENT_SECRET");
+        let nw_timeout_secs = match non_empty(&get, "NUSAWORK_TIMEOUT_SECS") {
+            Some(raw) => {
+                let secs = raw.parse::<u64>().map_err(|_| ConfigError::InvalidEnv {
+                    key: "NUSAWORK_TIMEOUT_SECS",
+                    reason: format!("expected positive integer, got '{raw}'"),
+                })?;
+                if !(1..=300).contains(&secs) {
+                    return Err(ConfigError::InvalidEnv {
+                        key: "NUSAWORK_TIMEOUT_SECS",
+                        reason: "must be between 1 and 300".to_string(),
+                    });
+                }
+                secs
+            }
+            None => 30,
+        };
+        let nw_sync_interval_secs = match non_empty(&get, "NUSAWORK_SYNC_INTERVAL_SECS") {
+            Some(raw) => {
+                let secs = raw.parse::<u64>().map_err(|_| ConfigError::InvalidEnv {
+                    key: "NUSAWORK_SYNC_INTERVAL_SECS",
+                    reason: format!("expected positive integer, got '{raw}'"),
+                })?;
+                if !(60..=86_400).contains(&secs) {
+                    return Err(ConfigError::InvalidEnv {
+                        key: "NUSAWORK_SYNC_INTERVAL_SECS",
+                        reason: "must be between 60 and 86400".to_string(),
+                    });
+                }
+                secs
+            }
+            None => 3600,
+        };
+        let nusawork = match (nw_url, nw_client_id, nw_client_secret) {
+            (None, None, None) => None,
+            (Some(base_url), Some(client_id), Some(client_secret)) => Some(NusaworkEnvConfig {
                 base_url,
-                api_token,
+                client_id,
+                client_secret,
+                timeout_secs: nw_timeout_secs,
+                sync_interval_secs: nw_sync_interval_secs,
             }),
-            (None, Some(_)) => return Err(ConfigError::MissingEnv("NUSAWORK_BASE_URL")),
-            (Some(_), None) => return Err(ConfigError::MissingEnv("NUSAWORK_API_TOKEN")),
+            (None, _, _) => return Err(ConfigError::MissingEnv("NUSAWORK_BASE_URL")),
+            (_, None, _) => return Err(ConfigError::MissingEnv("NUSAWORK_CLIENT_ID")),
+            (_, _, None) => return Err(ConfigError::MissingEnv("NUSAWORK_CLIENT_SECRET")),
         };
 
         let object_store = match non_empty(&get, "OBJECT_STORE_BACKEND")
@@ -522,6 +583,23 @@ impl ServerConfig {
             None => Arc::new(UnconfiguredAiProvider),
         }
     }
+
+    /// Builds an `HttpNusaworkClient` when Nusawork OAuth2 credentials are configured,
+    /// returning `None` (sync explicitly disabled) when unconfigured.
+    pub fn build_nusawork_client(&self) -> Option<Arc<HttpNusaworkClient>> {
+        let nw_cfg = self.nusawork.as_ref()?;
+        match HttpNusaworkClient::new(nw_cfg.to_nusawork_config()) {
+            Ok(client) => Some(Arc::new(client)),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    base_url = %nw_cfg.base_url,
+                    "failed to initialize HttpNusaworkClient; disabling Nusawork sync"
+                );
+                None
+            }
+        }
+    }
 }
 
 /// Fallback AI provider returned when no external LLM credentials are configured.
@@ -576,6 +654,7 @@ pub struct AppState {
     pub ai_provider: Arc<dyn AiProvider>,
     pub stt_provider: Arc<dyn SttProvider>,
     pub object_store: Arc<dyn ObjectStore>,
+    pub nusawork_client: Option<Arc<HttpNusaworkClient>>,
     pub config: ServerConfig,
     pub mcp_state: McpState,
     pub pull_and_push_state: PullAndPushState,
@@ -589,11 +668,13 @@ impl AppState {
         object_store: Arc<dyn ObjectStore>,
         config: ServerConfig,
     ) -> Self {
+        let nusawork_client = config.build_nusawork_client();
         Self {
             pool,
             ai_provider,
             stt_provider,
             object_store,
+            nusawork_client,
             config,
             mcp_state: McpState::default(),
             pull_and_push_state: PullAndPushState::default(),
@@ -612,7 +693,16 @@ impl AppState {
     }
 
     pub fn with_config(mut self, config: ServerConfig) -> Self {
+        self.nusawork_client = config.build_nusawork_client();
         self.config = config;
+        self
+    }
+
+    pub fn with_nusawork_client(
+        mut self,
+        nusawork_client: Option<Arc<HttpNusaworkClient>>,
+    ) -> Self {
+        self.nusawork_client = nusawork_client;
         self
     }
 
@@ -710,7 +800,7 @@ mod tests {
 
         let err = ServerConfig::from_lookup(lookup(&[("NUSAWORK_BASE_URL", "https://nw.test")]))
             .unwrap_err();
-        assert_eq!(err, ConfigError::MissingEnv("NUSAWORK_API_TOKEN"));
+        assert_eq!(err, ConfigError::MissingEnv("NUSAWORK_CLIENT_ID"));
 
         let err = ServerConfig::from_lookup(lookup(&[("OBJECT_STORE_BACKEND", "s3")])).unwrap_err();
         assert_eq!(err, ConfigError::MissingEnv("S3_BUCKET"));
@@ -736,7 +826,8 @@ mod tests {
             ("GOOGLE_CLIENT_SECRET", "super_google_secret"),
             ("GOOGLE_REDIRECT_URI", "https://app.test/callback"),
             ("NUSAWORK_BASE_URL", "https://nw.test"),
-            ("NUSAWORK_API_TOKEN", "super_nusawork_token"),
+            ("NUSAWORK_CLIENT_ID", "nw-client-id"),
+            ("NUSAWORK_CLIENT_SECRET", "super_nusawork_token"),
             ("OBJECT_STORE_BACKEND", "s3"),
             ("S3_BUCKET", "daylog-bucket"),
             ("S3_ACCESS_KEY_ID", "super_s3_key"),
@@ -839,5 +930,60 @@ mod tests {
         assert!(!ai_dbg.contains("sk-super-secret-ai-key-999"));
         assert!(ai_dbg.contains("[REDACTED]"));
         assert!(ai_dbg.contains("gpt-4o-mini"));
+    }
+
+    #[test]
+    fn nusawork_env_parses_complete_empty_partial_and_redacts_secret() {
+        let empty = ServerConfig::from_lookup(lookup(&[])).unwrap();
+        assert!(empty.nusawork.is_none());
+        assert!(empty.build_nusawork_client().is_none());
+
+        let missing_secret = ServerConfig::from_lookup(lookup(&[
+            ("NUSAWORK_BASE_URL", "https://hris.example.com"),
+            ("NUSAWORK_CLIENT_ID", "nw-client"),
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            missing_secret,
+            ConfigError::MissingEnv("NUSAWORK_CLIENT_SECRET")
+        );
+
+        let bad_interval =
+            ServerConfig::from_lookup(lookup(&[("NUSAWORK_SYNC_INTERVAL_SECS", "10")]))
+                .unwrap_err();
+        assert!(matches!(
+            bad_interval,
+            ConfigError::InvalidEnv {
+                key: "NUSAWORK_SYNC_INTERVAL_SECS",
+                ..
+            }
+        ));
+
+        let complete = ServerConfig::from_lookup(lookup(&[
+            ("NUSAWORK_BASE_URL", "https://hris.example.com"),
+            ("NUSAWORK_CLIENT_ID", "nw-client"),
+            ("NUSAWORK_CLIENT_SECRET", "top-secret-nw-999"),
+            ("NUSAWORK_TIMEOUT_SECS", "20"),
+            ("NUSAWORK_SYNC_INTERVAL_SECS", "1800"),
+        ]))
+        .unwrap();
+        let nw = complete.nusawork.as_ref().expect("nusawork configured");
+        assert_eq!(nw.base_url, "https://hris.example.com");
+        assert_eq!(nw.client_id, "nw-client");
+        assert_eq!(nw.timeout_secs, 20);
+        assert_eq!(nw.sync_interval_secs, 1800);
+
+        let client = complete
+            .build_nusawork_client()
+            .expect("client built from env");
+        for dbg in [
+            format!("{complete:?}"),
+            format!("{nw:?}"),
+            format!("{:?}", nw.to_nusawork_config()),
+            format!("{client:?}"),
+        ] {
+            assert!(!dbg.contains("top-secret-nw-999"));
+            assert!(dbg.contains("[REDACTED]"));
+        }
     }
 }
