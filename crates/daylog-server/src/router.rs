@@ -1,13 +1,14 @@
 use axum::{middleware as axum_mw, routing::get, Json, Router};
 use daylog_integrations::google_oidc::DEFAULT_GOOGLE_AUTH_ENDPOINT;
 use tower_http::compression::CompressionLayer;
+use tower_sessions_sqlx_store::PostgresStore;
 use utoipa::OpenApi;
 
 use crate::{
     admin::{admin_router, AdminService},
     ai_gateway::{ai_gateway_router, AiGatewayConfig, AiGatewayService},
     ai_phase2::{ai_phase2_router, AiPhase2Config, AiPhase2Service},
-    auth::google_auth_router,
+    auth::{build_session_layer_from_config, google_auth_router},
     comparator::build_comparator_router,
     dashboard::{dashboard_router, DashboardService},
     diary::diary_router,
@@ -29,7 +30,7 @@ use crate::{
     search::build_search_router,
     semantic_search::{semantic_search_router, SemanticSearchService},
     standalone_auth::{standalone_auth_router, StandaloneAuthService},
-    state::{AppState, EnvironmentMode},
+    state::AppState,
     voice::{voice_router, VoiceConfig, VoiceService},
 };
 
@@ -62,7 +63,10 @@ pub fn build_app(state: AppState) -> Router {
         .as_ref()
         .map(|cfg| cfg.auth_endpoint.clone())
         .unwrap_or_else(|| DEFAULT_GOOGLE_AUTH_ENDPOINT.to_string());
-    let secure_cookies = state.config.env == EnvironmentMode::Production;
+    let secure_cookies = state.config.session_cookie_secure();
+    let email_sender = state.email_sender;
+    let session_layer =
+        build_session_layer_from_config(PostgresStore::new(pool.clone()), &state.config);
     let crm_config = state.config.crm_config;
     let cors_origins = state.config.cors_allowed_origins;
     let metrics_bearer_token = state.config.metrics_bearer_token;
@@ -102,7 +106,7 @@ pub fn build_app(state: AppState) -> Router {
         .merge(mcp_router(McpService::new(mcp_state)))
         .merge(notifications_router(NotificationService::new(
             pool.clone(),
-            None,
+            email_sender,
         )))
         .merge(pull_and_push_router(pull_and_push_state))
         .merge(build_sales_context_router(pool.clone(), crm_config))
@@ -115,6 +119,7 @@ pub fn build_app(state: AppState) -> Router {
             stt_provider,
             VoiceConfig::default(),
         )))
+        .layer(session_layer)
         .layer(axum_mw::from_fn(body_limit_middleware))
         .layer(axum_mw::from_fn(http_metrics_middleware))
         .layer(axum_mw::from_fn_with_state(

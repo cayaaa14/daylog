@@ -53,7 +53,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors", "limit", "request-id", "propagate-header", "compression-gzip"] }
 governor = "0.8"
 tower_governor = "0.6"
-tower-sessions = "0.13"
+tower-sessions = { version = "0.13", features = ["signed"] }
 tower-sessions-sqlx-store = { version = "0.14", features = ["postgres"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }

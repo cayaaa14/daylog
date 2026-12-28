@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use thiserror::Error;
 use totp_rs::{Algorithm, Secret, TOTP};
-use tower_sessions::cookie::SameSite;
+use tower_sessions::cookie::{Key, SameSite};
+use tower_sessions::service::SignedCookie;
 use tower_sessions::session::Id as SessionId;
 use tower_sessions::{Expiry, Session, SessionManagerLayer, SessionStore};
 use tower_sessions_sqlx_store::PostgresStore;
@@ -82,6 +83,56 @@ pub fn build_session_layer(store: PostgresStore) -> SessionManagerLayer<Postgres
         .with_secure(true)
         .with_same_site(SameSite::Lax)
         .with_expiry(Expiry::OnInactivity(time::Duration::hours(24)))
+}
+
+/// Derives a 64-byte cookie signing key from the configured `SESSION_SECRET`.
+fn derive_session_cookie_key(secret: &str) -> Key {
+    let mut part1 = Sha256::new();
+    part1.update(b"daylog-session-cookie-signing-v1:");
+    part1.update(secret.as_bytes());
+
+    let mut part2 = Sha256::new();
+    part2.update(b"daylog-session-cookie-encryption-v1:");
+    part2.update(secret.as_bytes());
+
+    let mut master = [0u8; 64];
+    master[..32].copy_from_slice(&part1.finalize());
+    master[32..].copy_from_slice(&part2.finalize());
+    Key::from(&master)
+}
+
+/// Builds a signed `SessionManagerLayer` for any `SessionStore`.
+///
+/// Sets `HttpOnly`, `SameSite=Lax`, and `Secure` according to `secure`
+/// (`true` outside development mode, `false` in local development).
+pub fn build_signed_session_layer<S>(
+    store: S,
+    secret: &str,
+    secure: bool,
+) -> SessionManagerLayer<S, SignedCookie>
+where
+    S: SessionStore + Clone,
+{
+    let key = derive_session_cookie_key(secret);
+    SessionManagerLayer::new(store)
+        .with_name("daylog_session")
+        .with_http_only(true)
+        .with_secure(secure)
+        .with_same_site(SameSite::Lax)
+        .with_expiry(Expiry::OnInactivity(time::Duration::hours(24)))
+        .with_signed(key)
+}
+
+/// Builds the production/development signed PostgreSQL session layer from `ServerConfig`.
+pub fn build_session_layer_from_config(
+    store: PostgresStore,
+    config: &crate::state::ServerConfig,
+) -> SessionManagerLayer<PostgresStore, SignedCookie> {
+    build_signed_session_layer(
+        store,
+        config.session_secret_for_signing(),
+        config.session_cookie_secure(),
+    )
 }
 
 pub fn hash_password(plain: &str) -> Result<String, AuthError> {

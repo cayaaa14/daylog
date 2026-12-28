@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use crate::{
     mcp_server::McpState,
+    notifications::{EmailSender, LettreSmtpSender, SmtpConfig},
     pull_and_push::PullAndPushState,
     sales_context::CrmClientConfig,
     voice::{SttError, SttProvider, SttResult},
@@ -180,6 +181,18 @@ pub struct SmtpEnvConfig {
     pub password: Option<String>,
 }
 
+impl SmtpEnvConfig {
+    pub fn to_smtp_config(&self) -> SmtpConfig {
+        SmtpConfig {
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            password: self.password.clone(),
+            from_address: self.from.clone(),
+        }
+    }
+}
+
 impl fmt::Debug for SmtpEnvConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SmtpEnvConfig")
@@ -280,6 +293,31 @@ impl Default for ServerConfig {
             ai_provider: None,
             crm_config: None,
         }
+    }
+}
+
+const DEV_FALLBACK_SESSION_SECRET: &str = "daylog-local-development-session-secret-not-for-prod";
+
+fn is_default_session_secret(secret: &str) -> bool {
+    let lower = secret.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "change-me-in-production" | "changeme" | "change-me" | "default" | "secret"
+    ) || lower.contains("change-me-in-production")
+}
+
+fn validate_production_session_secret(secret: Option<&str>) -> Result<&str, ConfigError> {
+    match secret {
+        None => Err(ConfigError::MissingEnv("SESSION_SECRET")),
+        Some(secret) if is_default_session_secret(secret) => Err(ConfigError::InvalidEnv {
+            key: "SESSION_SECRET",
+            reason: "must not use default placeholder value in production".to_string(),
+        }),
+        Some(secret) if secret.len() < 32 => Err(ConfigError::InvalidEnv {
+            key: "SESSION_SECRET",
+            reason: "must be at least 32 characters in production".to_string(),
+        }),
+        Some(secret) => Ok(secret),
     }
 }
 
@@ -410,16 +448,7 @@ impl ServerConfig {
 
         let session_secret = non_empty(&get, "SESSION_SECRET");
         if env == EnvironmentMode::Production {
-            match &session_secret {
-                None => return Err(ConfigError::MissingEnv("SESSION_SECRET")),
-                Some(secret) if secret.len() < 32 => {
-                    return Err(ConfigError::InvalidEnv {
-                        key: "SESSION_SECRET",
-                        reason: "must be at least 32 characters in production".to_string(),
-                    });
-                }
-                Some(_) => {}
-            }
+            validate_production_session_secret(session_secret.as_deref())?;
         }
 
         let cors_allowed_origins = non_empty(&get, "CORS_ALLOWED_ORIGINS")
@@ -708,6 +737,47 @@ impl ServerConfig {
             .as_ref()
             .map(|cfg| Arc::new(GoogleOidcClient::new(cfg.to_oidc_config())))
     }
+
+    /// Returns whether session cookies must carry the `Secure` attribute.
+    ///
+    /// Enabled in every non-development environment (e.g. `production`).
+    pub fn session_cookie_secure(&self) -> bool {
+        self.env != EnvironmentMode::Development
+    }
+
+    /// Returns the session signing secret for `tower-sessions`.
+    ///
+    /// In `Development`, falls back to a deterministic local-only dev secret if unset.
+    /// In `Production`, panics if `ServerConfig` was constructed bypassing `from_env()`
+    /// with a missing, short, or default placeholder `SESSION_SECRET`.
+    pub fn session_secret_for_signing(&self) -> &str {
+        if self.env == EnvironmentMode::Production {
+            validate_production_session_secret(self.session_secret.as_deref())
+                .expect("production ServerConfig requires a valid non-default SESSION_SECRET")
+        } else {
+            self.session_secret
+                .as_deref()
+                .unwrap_or(DEV_FALLBACK_SESSION_SECRET)
+        }
+    }
+
+    /// Builds a `LettreSmtpSender` when `SMTP_*` credentials are configured,
+    /// returning `None` (email notifications explicitly disabled) when unconfigured.
+    pub fn build_email_sender(&self) -> Option<Arc<dyn EmailSender>> {
+        let smtp_cfg = self.smtp.as_ref()?;
+        match LettreSmtpSender::new(&smtp_cfg.to_smtp_config()) {
+            Ok(sender) => Some(Arc::new(sender)),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    host = %smtp_cfg.host,
+                    port = smtp_cfg.port,
+                    "failed to initialize LettreSmtpSender; disabling email notifications"
+                );
+                None
+            }
+        }
+    }
 }
 
 /// Fallback AI provider returned when no external LLM credentials are configured.
@@ -764,6 +834,7 @@ pub struct AppState {
     pub object_store: Arc<dyn ObjectStore>,
     pub nusawork_client: Option<Arc<HttpNusaworkClient>>,
     pub google_oidc: Option<Arc<GoogleOidcClient>>,
+    pub email_sender: Option<Arc<dyn EmailSender>>,
     pub config: ServerConfig,
     pub mcp_state: McpState,
     pub pull_and_push_state: PullAndPushState,
@@ -779,6 +850,7 @@ impl AppState {
     ) -> Self {
         let nusawork_client = config.build_nusawork_client();
         let google_oidc = config.build_google_oidc_client();
+        let email_sender = config.build_email_sender();
         Self {
             pool,
             ai_provider,
@@ -786,6 +858,7 @@ impl AppState {
             object_store,
             nusawork_client,
             google_oidc,
+            email_sender,
             config,
             mcp_state: McpState::default(),
             pull_and_push_state: PullAndPushState::default(),
@@ -806,7 +879,13 @@ impl AppState {
     pub fn with_config(mut self, config: ServerConfig) -> Self {
         self.nusawork_client = config.build_nusawork_client();
         self.google_oidc = config.build_google_oidc_client();
+        self.email_sender = config.build_email_sender();
         self.config = config;
+        self
+    }
+
+    pub fn with_email_sender(mut self, email_sender: Option<Arc<dyn EmailSender>>) -> Self {
+        self.email_sender = email_sender;
         self
     }
 
@@ -1223,5 +1302,87 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn production_rejects_default_placeholder_session_secret_even_if_long() {
+        for bad_secret in [
+            "change-me-in-production",
+            "CHANGE-ME-IN-PRODUCTION",
+            "change-me-in-production-extra-padding-chars",
+        ] {
+            let err = ServerConfig::from_lookup(lookup(&[
+                ("DAYLOG_ENV", "production"),
+                ("DATABASE_URL", "postgres://u:p@localhost:5432/daylog"),
+                ("SESSION_SECRET", bad_secret),
+            ]))
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidEnv {
+                        key: "SESSION_SECRET",
+                        ..
+                    }
+                ),
+                "expected InvalidEnv for '{bad_secret}', got {err:?}"
+            );
+        }
+
+        let dev_cfg = ServerConfig::from_lookup(lookup(&[])).unwrap();
+        assert!(!dev_cfg.session_cookie_secure());
+
+        let prod_cfg = ServerConfig::from_lookup(lookup(&[
+            ("DAYLOG_ENV", "production"),
+            ("DATABASE_URL", "postgres://u:p@localhost:5432/daylog"),
+            ("SESSION_SECRET", "k8f92mP4qR7sT1uV3wX6yZ0aB2cD5eF8gH9jK1lM"),
+        ]))
+        .unwrap();
+        assert!(prod_cfg.session_cookie_secure());
+        assert_eq!(
+            prod_cfg.session_secret_for_signing(),
+            "k8f92mP4qR7sT1uV3wX6yZ0aB2cD5eF8gH9jK1lM"
+        );
+    }
+
+    #[test]
+    fn smtp_env_builds_sender_when_configured_disabled_when_empty_and_redacts_password() {
+        let empty = ServerConfig::from_lookup(lookup(&[])).unwrap();
+        assert!(empty.smtp.is_none());
+        assert!(empty.build_email_sender().is_none());
+
+        let bad_port = ServerConfig::from_lookup(lookup(&[
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_PORT", "not-a-port"),
+            ("SMTP_FROM", "noreply@example.com"),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            bad_port,
+            ConfigError::InvalidEnv {
+                key: "SMTP_PORT",
+                ..
+            }
+        ));
+
+        let complete = ServerConfig::from_lookup(lookup(&[
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_PORT", "587"),
+            ("SMTP_USERNAME", "mailer-user"),
+            ("SMTP_PASSWORD", "super-secret-smtp-pass-999"),
+            ("SMTP_FROM", "noreply@example.com"),
+        ]))
+        .unwrap();
+        let smtp = complete.smtp.as_ref().expect("smtp configured");
+        assert!(complete.build_email_sender().is_some());
+
+        for dbg in [
+            format!("{complete:?}"),
+            format!("{smtp:?}"),
+            format!("{:?}", smtp.to_smtp_config()),
+        ] {
+            assert!(!dbg.contains("super-secret-smtp-pass-999"));
+            assert!(dbg.contains("[REDACTED]"));
+        }
     }
 }

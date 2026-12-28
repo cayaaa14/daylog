@@ -7,6 +7,7 @@ use daylog_server::{
 };
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
+use tower_sessions_sqlx_store::PostgresStore;
 use tracing::{error, info};
 use tracing_subscriber::{fmt, EnvFilter};
 
@@ -32,6 +33,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ai_model = ai_provider.model(),
         nusawork_configured = config.nusawork.is_some(),
         google_oidc_configured = config.google_oidc.is_some(),
+        smtp_configured = config.smtp.is_some(),
+        session_cookie_secure = config.session_cookie_secure(),
         "starting daylog-server"
     );
 
@@ -44,6 +47,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     daylog_db::MIGRATOR.run(&pool).await?;
     info!("database migrations applied");
+
+    let session_store = PostgresStore::new(pool.clone());
+    session_store.migrate().await?;
+    info!("session store migrations applied");
 
     let workers = WorkerRuntime::start(pool.clone(), config.clone()).await;
     let state = AppState::from_pool(pool)

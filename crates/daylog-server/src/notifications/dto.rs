@@ -55,6 +55,25 @@ pub struct SmtpConfig {
     pub from_address: String,
 }
 
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &self
+                    .password
+                    .as_ref()
+                    .map(|_| "[REDACTED]")
+                    .unwrap_or("None"),
+            )
+            .field("from_address", &self.from_address)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct LettreSmtpSender {
     transport: AsyncSmtpTransport<Tokio1Executor>,
