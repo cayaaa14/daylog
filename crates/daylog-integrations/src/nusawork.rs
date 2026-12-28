@@ -1,3 +1,4 @@
+use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
@@ -5,12 +6,23 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NusaworkConfig {
     pub base_url: String,
     pub client_id: String,
     pub client_secret: String,
     pub timeout: Duration,
+}
+
+impl fmt::Debug for NusaworkConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NusaworkConfig")
+            .field("base_url", &self.base_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +94,14 @@ pub struct HttpNusaworkClient {
     http: reqwest::Client,
 }
 
+impl fmt::Debug for HttpNusaworkClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpNusaworkClient")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
 impl HttpNusaworkClient {
     pub fn new(config: NusaworkConfig) -> Result<Self, NusaworkError> {
         let http = reqwest::Client::builder()
@@ -89,6 +109,10 @@ impl HttpNusaworkClient {
             .use_rustls_tls()
             .build()?;
         Ok(Self { config, http })
+    }
+
+    pub fn config(&self) -> &NusaworkConfig {
+        &self.config
     }
 
     async fn fetch_app_token(&self) -> Result<String, NusaworkError> {
@@ -152,5 +176,109 @@ impl NusaworkConnector for HttpNusaworkClient {
             leaves,
             presences,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn debug_redacts_client_secret() {
+        let cfg = NusaworkConfig {
+            base_url: "https://hris.example.com".to_string(),
+            client_id: "nw-client-id".to_string(),
+            client_secret: "super-secret-nusawork-value".to_string(),
+            timeout: Duration::from_secs(15),
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains("super-secret-nusawork-value"));
+        assert!(cfg_dbg.contains("[REDACTED]"));
+        assert!(cfg_dbg.contains("nw-client-id"));
+
+        let client = HttpNusaworkClient::new(cfg).expect("build client");
+        let client_dbg = format!("{client:?}");
+        assert!(!client_dbg.contains("super-secret-nusawork-value"));
+        assert!(client_dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn fetch_snapshot_uses_client_credentials_and_handles_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/api/oauth/token"))
+            .and(body_string_contains("grant_type=client_credentials"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "nw-access-token"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/emp/api/v4.1/client/employee/all"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "external_id": "NW-1",
+                    "nik": "EMP-001",
+                    "email": "budi@daylog.co.id",
+                    "full_name": "Budi",
+                    "job_title": "Engineer",
+                    "status": "active",
+                    "timezone": "Asia/Jakarta"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/requests/time-offs/schedule"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [] })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/attendance/api/client/list-presence"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [] })))
+            .mount(&server)
+            .await;
+
+        let client = HttpNusaworkClient::new(NusaworkConfig {
+            base_url: server.uri(),
+            client_id: "nw-id".to_string(),
+            client_secret: "nw-secret".to_string(),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let snap = client.fetch_snapshot().await.expect("fetch snapshot");
+        assert_eq!(snap.employees.len(), 1);
+        assert_eq!(snap.employees[0].nik, "EMP-001");
+
+        // Timeout case
+        let slow_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/api/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(250))
+                    .set_body_json(json!({ "access_token": "late" })),
+            )
+            .mount(&slow_server)
+            .await;
+
+        let fast_timeout_client = HttpNusaworkClient::new(NusaworkConfig {
+            base_url: slow_server.uri(),
+            client_id: "nw-id".to_string(),
+            client_secret: "nw-secret".to_string(),
+            timeout: Duration::from_millis(50),
+        })
+        .unwrap();
+        let err = fast_timeout_client
+            .fetch_snapshot()
+            .await
+            .expect_err("expected timeout");
+        match err {
+            NusaworkError::Http(e) => assert!(e.is_timeout(), "expected timeout error, got {e}"),
+            other => panic!("expected Http timeout error, got {other:?}"),
+        }
     }
 }

@@ -30,6 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_connections = config.db_max_connections,
         ai_configured = config.ai_provider.is_some(),
         ai_model = ai_provider.model(),
+        nusawork_configured = config.nusawork.is_some(),
         "starting daylog-server"
     );
 

@@ -21,6 +21,7 @@ use crate::{
     },
     notifications::{notifications_router, NotificationService},
     observability::{http_metrics_middleware, metrics_router, MetricsState},
+    org_sync::optional_nusawork_sync_router,
     pull_and_push::pull_and_push_router,
     sales_context::build_sales_context_router,
     search::build_search_router,
@@ -51,6 +52,7 @@ pub fn build_app(state: AppState) -> Router {
     let pool = state.pool;
     let ai_provider = state.ai_provider;
     let stt_provider = state.stt_provider;
+    let nusawork_client = state.nusawork_client;
     let crm_config = state.config.crm_config;
     let cors_origins = state.config.cors_allowed_origins;
     let metrics_bearer_token = state.config.metrics_bearer_token;
@@ -64,6 +66,7 @@ pub fn build_app(state: AppState) -> Router {
         .merge(health_router())
         .merge(readyz_router(pool.clone()))
         .merge(metrics_router(metrics_state))
+        .merge(optional_nusawork_sync_router(pool.clone(), nusawork_client))
         .merge(admin_router(AdminService::new(pool.clone())))
         .merge(ai_gateway_router(AiGatewayService::new(
             pool.clone(),
